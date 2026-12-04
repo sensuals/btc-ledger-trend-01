@@ -1,4 +1,4 @@
-"""BTC Ledger bot: hardened dip-buy rotation with drawdown brakes.
+"""BTC Ledger bot: dip-buy rotation with peak-lock, burst re-entry, micro overlay.
 
 Protocol agent-fun/btc-ledger/v1: one JSON candle line in (ETH, SOL, RAY quoted
 in BTC, 15-minute candles), exactly one JSON decision line out per candle, read
@@ -8,18 +8,29 @@ Strategy in one paragraph: the score is final BTC times (1 - worst drawdown),
 so the bot holds a single full-size position only while the trend supports it
 and defends the equity curve with brakes measured on an exact integer replica
 of its own ledger (BTC balance, quantities, pending fills at the next open,
-equity marked at the latest closes, peak equity). An entry buys the deepest
-dip among the three assets: price at least 0.8% below its 80-step rolling
-high, still above SMA120 less a 1.8% buffer, and no longer falling (close
-above the close 2 steps ago). Entries are blocked while the drawdown from
-the re-armed equity peak exceeds 2.5%, while the all-time equity drawdown
-exceeds 3.5%, or during a 32-step cooldown after a brake exit. Exits: a
-3.5% equity drawdown brake (the peak re-arms after the cooldown so the bot
-is never locked in cash), an immediate exit when the close falls more than
-2.0% below SMA120, or 16 consecutive closes with the fast trend broken
-(SMA28 at or below SMA120, or close at or below SMA120). A late-window
-guard buys 20% of ETH if no trade has filled by step 240, so the entry
-always meets the one-filled-trade bar.
+equity marked at the latest closes, peak equity). The main entry buys the
+deepest dip among the three assets: price at least 0.3% below its 128-step
+rolling high, still above SMA192 less a 1.5% buffer, and no longer falling
+(close above the close 2 steps ago). Entries are blocked while the drawdown
+from the re-armed equity peak exceeds 2.5%, while the all-time equity
+drawdown exceeds 3.5%, or during cooldowns. Exits: a 3.5% equity drawdown
+brake (the peak re-arms after the 32-step cooldown so the bot is never
+locked in cash); a peak-lock that sells while the position is still at
+least 2% in profit once equity has given back 1.2% from its peak; a
+gain-gated trailing stop that arms once the position is up 4% and exits on
+a 1.8% fall from the position's peak close; a fail-stop that exits a
+position still down 1.2% after 8 steps; an exit when a position up more
+than 6% closes below SMA28; an immediate exit when the close falls more
+than 2.0% below SMA192; or 16 consecutive closes with the fast trend
+broken (SMA28 at or below SMA192, or close at or below SMA192). After a
+peak-lock or trailing exit, a 32-step re-entry window opens: the bot buys
+back on a fresh 0.3% dip, or on momentum (24-step momentum above 2% with
+the trend up) if price runs away instead of dipping. While completely
+flat with the mid trend up (close and SMA28 above SMA48), a small micro
+overlay buys 48% on a 0.5% dip from the 48-step high and exits on a 1.5%
+trailing stop, a 1.2% take-profit, a 1.0% stop, or 6 closes below SMA48.
+A late-window guard buys 20% of ETH if no trade has filled by step 240, so
+the entry always meets the one-filled-trade bar.
 """
 
 import json
@@ -56,6 +67,15 @@ REENTRY_WINDOW = 32
 REENTRY_DIP_MIN = 0.003
 MOM_N = 24
 MOM_MIN = 0.02
+MICRO_MA_N = 48
+MICRO_N = 48
+MICRO_DIP_MIN = 0.005
+MICRO_SIZE = 48
+MICRO_TRAIL = 0.015
+MICRO_TP = 0.012
+MICRO_STOP = 0.01
+MICRO_HYST = 6
+MICRO_COOLDOWN = 4
 GUARD_STEP = 240
 GUARD_ASSET = "ETH"
 GUARD_PCT = 20
@@ -80,8 +100,8 @@ def sma(vals, n):
 
 class Asset:
     __slots__ = ("closes", "latest_close", "qty", "pending", "break_streak",
-                 "pos_peak", "entry_step", "entry_price", "trail_armed",
-                 "lock_done")
+                 "pos_peak", "entry_step", "entry_price", "micro", "micro_peak",
+                 "trail_armed", "lock_done")
 
     def __init__(self):
         self.closes = []
@@ -92,6 +112,8 @@ class Asset:
         self.pos_peak = None
         self.entry_step = None
         self.entry_price = None
+        self.micro = False
+        self.micro_peak = None
         self.trail_armed = False
         self.lock_done = False
 
@@ -112,6 +134,12 @@ class Asset:
             return 0.0
         hi = max(self.closes[-DIP_N:])
         return 1.0 - self.closes[-1] / hi if hi > 0 else 0.0
+
+    def micro_dip(self):
+        if len(self.closes) <= MICRO_N:
+            return -1.0
+        hi = max(self.closes[-MICRO_N:])
+        return 1.0 - self.closes[-1] / hi if hi > 0 else -1.0
 
     def momentum(self):
         if len(self.closes) <= MOM_N or self.latest_close is None:
@@ -234,6 +262,8 @@ class Bot:
         x = closes[-1]
         if a.qty > 0:
             a.pos_peak = x if a.pos_peak is None else max(a.pos_peak, x)
+            if a.micro:
+                a.micro_peak = x if a.micro_peak is None else max(a.micro_peak, x)
 
         equity = self.equity()
         if self.brake_reset_pending and step > self.cooldown_until and not self._any_pos():
@@ -251,6 +281,35 @@ class Bot:
 
         up = a.trend_up()
         gain = (x / a.entry_price - 1.0) if (a.qty > 0 and a.entry_price) else 0.0
+
+        # Micro position exits.
+        if a.qty > 0 and a.micro and a.pending is None:
+            if dd > BRAKE:
+                self.cooldown_until = step + COOLDOWN
+                self.brake_reset_pending = True
+                a.micro = False
+                return self._do_sell_all(a, equity, t)
+            exit_micro = False
+            if a.micro_peak is not None and x < a.micro_peak * (1.0 - MICRO_TRAIL):
+                exit_micro = True
+            if gain >= MICRO_TP:
+                exit_micro = True
+            if a.entry_price and x < a.entry_price * (1.0 - MICRO_STOP):
+                exit_micro = True
+            mm = a.sma(MICRO_MA_N)
+            if not (mm is not None and x > mm):
+                a.break_streak += 1
+                if a.break_streak >= MICRO_HYST:
+                    exit_micro = True
+            else:
+                a.break_streak = 0
+            if exit_micro:
+                a.micro = False
+                a.micro_peak = None
+                self.trail_cooldown_until = max(self.trail_cooldown_until,
+                                                step + MICRO_COOLDOWN)
+                return self._do_sell_all(a, equity, t)
+            return HOLD
 
         # Main position exits.
         if a.qty > 0 and a.pending is None:
@@ -310,6 +369,18 @@ class Bot:
                         best = max(self.assets.values(), key=lambda z: z.momentum())
                         if best is a:
                             return self._do_buy(a, equity, SIZE, t)
+                # Micro overlay: small dip trades while flat in a mid uptrend.
+                if len(closes) > MICRO_N:
+                    mm = a.sma(MICRO_MA_N)
+                    mf = a.sma(FAST)
+                    if mm is not None and mf is not None and x > mm and mf > mm:
+                        mstab = x > closes[-2] if len(closes) > 2 else False
+                        if a.micro_dip() >= MICRO_DIP_MIN and mstab:
+                            best = max(self.assets.values(), key=lambda z: z.micro_dip())
+                            if best is a:
+                                a.micro = True
+                                a.micro_peak = x
+                                return self._do_buy(a, equity, MICRO_SIZE, t)
 
         # Eligibility guard: at least one filled trade must exist.
         if (step >= GUARD_STEP and self.filled_trades == 0 and not self.guard_done
