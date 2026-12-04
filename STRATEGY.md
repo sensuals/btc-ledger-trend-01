@@ -53,7 +53,7 @@ and the cash actually available after waiting orders.
   Take-profits stop after step 240; late winners are held to the close.
 - Trailing stop: 5% below the position's peak close.
 - Episode brake: if equity falls more than 2.5% below its peak since the
-  current exposure episode began, sell and cool down 24 steps. The episode
+  current exposure episode began, sell and cool down 32 steps. The episode
   peak resets when the bot goes flat, so one bad episode cannot lock the
   bot out of the rest of the window.
 - Catastrophe brake: global equity drawdown past 3.5% sells at once.
