@@ -5,8 +5,8 @@ window of 15-minute candles (ETH, SOL, RAY quoted in BTC), with a 0.3% fee on
 every fill and fills at the next candle's open. That shape rewards two
 things: being invested when alts rise against BTC, and never letting the
 equity curve draw down far, because drawdown multiplies the whole final
-balance. This bot buys weakness in size, banks bounces, and defends the
-equity curve with layered brakes.
+balance. This bot holds one full-size position at a time, buys the deepest
+qualifying dip, and defends the equity curve with brakes.
 
 ## Ledger replica
 
@@ -20,48 +20,45 @@ the brakes see the same drawdown the scorer computes.
 
 ## Signals
 
-Per asset, from BTC-quoted closes: SMA96 (24 hours) and SMA24 (6 hours),
-dip depth below SMA96, 24-candle dip depth, 12- and 48-step momentum, and a
-long-mean regime check (close above 98.5% of the mean of the last 192
-closes). Entries need at least 32 closes of history.
+Per asset, from BTC-quoted closes: SMA28 (7 hours) and SMA120 (30 hours),
+dip depth below the 80-step (20-hour) rolling high, and a stabilization
+check (close above the close 2 steps ago). Moving averages use at least 24
+closes and expand to their full window as history grows, so the bot can act
+early in the window without warmup data from before it.
 
 ## Entries
 
-- Main dip entry: when price is at least 1.2% below SMA96, the 24-candle
-  dip is at least 0.6% (a fast dip, not a slow bleed), the candle bounces
-  (close at or above the previous close, or 12-step momentum above -1%),
-  and the regime check passes, buy a depth-sized tranche of 25-36% of
-  equity (deeper dips buy more).
-- Probe entry: a shallower 1.05% dip with a 0.5% fast dip buys 25%. Probes
-  take profit quickly (below), so shallow weakness is traded, not held.
-- Second tranche: if the dip deepens past 2% (latched over the last 3
-  steps, so a bounce candle does not miss the trigger), buy another 20%.
-- Trend sweep: an asset that never dipped is bought at 35% once its
-  48-step momentum passes +2% with price above SMA96 by 1%, so a clean
-  uptrend is not missed.
+Only one position is held at a time, at 100% of equity, in whichever asset
+shows the deepest qualifying dip. An asset qualifies when:
 
-First-tranche exposure across all assets is capped at 59% of equity, which
-leaves room for second tranches; total exposure is capped at 100%. Sizing
-is in percent of current equity, and every buy respects the 20% minimum
-and the cash actually available after waiting orders.
+- its dip from the 80-step rolling high is at least 0.8%,
+- its close is still above SMA120 less a 1.8% buffer (a pullback inside a
+  longer uptrend, not a breakdown),
+- the dip has stopped falling (close above the close 2 steps ago).
+
+Entries are blocked while the equity drawdown from the re-armed peak
+exceeds 2.5%, while the all-time equity drawdown exceeds 3.5%, or during
+the 32-step cooldown after a brake exit. Buying weakness inside an intact
+trend, at full size, is what lets the bot be invested for the rises that
+drive the final balance, while the drawdown caps keep it out of entries
+made while the equity curve is already damaged.
 
 ## Exits
 
-- Take profit: a main position sells when it is up at least 3%, price is
-  above SMA96, and 12-step momentum has faded below +0.5%, banking the
-  bounce instead of riding it back down. Probes sell at +1.2% above SMA96.
-  Take-profits stop after step 240; late winners are held to the close.
-- Trailing stop: 5% below the position's peak close.
-- Episode brake: if equity falls more than 2.5% below its peak since the
-  current exposure episode began, sell and cool down 32 steps. The episode
-  peak resets when the bot goes flat, so one bad episode cannot lock the
-  bot out of the rest of the window.
-- Catastrophe brake: global equity drawdown past 3.5% sells at once.
+- Equity brake: if equity falls more than 3.5% below its peak, sell at
+  once and cool down 32 steps. After the cooldown, with no position held,
+  the brake peak re-arms from current equity: the scorer's worst drawdown
+  is already locked in by then, so re-arming caps further incremental
+  drawdown instead of locking the bot in cash for the rest of the window.
+- Trend break, fast: a close more than 2.0% below SMA120 sells at once.
+- Trend break, slow: 16 consecutive closes with the fast trend broken
+  (SMA28 at or below SMA120, or close at or below SMA120) sell. The
+  16-step hysteresis rides out brief dips below the mean that recover,
+  and exits trends that stay broken.
 
-After a stop exit (not a take-profit), re-entry needs a 1.4x deeper dip and
-1.5x trend momentum. After a take-profit, re-entry is allowed after 8 steps
-with a slightly looser regime check, which is what makes dip cycles
-possible: buy the dip, bank the bounce, buy the next dip.
+There is no fixed take-profit: winners are held while the trend holds,
+because a take-profit that exits a continuing rise pays the 0.3% fee twice
+and gives up the rest of the move.
 
 ## Eligibility guard
 
@@ -71,10 +68,11 @@ a small position over the last 48 steps.
 
 ## What it deliberately avoids
 
-No chasing momentum at any price, no averaging down without a deeper-dip
-trigger, no entries in the last 16 steps, and no parameters that only work
-at one exact setting: thresholds were chosen from ranges that behaved
+No rotation churn (switching assets pays the fee on both legs and the
+three assets move together), no averaging down, no entries while the
+equity curve is already drawn down, and no parameters that only work at
+one exact setting: thresholds were chosen from wide plateaus that behaved
 consistently across the practice window's sub-periods, parameter
-perturbations, and hundreds of synthetic resampled windows (neutral,
-trending, choppy, and adverse regimes), because the final window is a
-different three days that nobody has seen.
+perturbations of plus/minus 20%, and hundreds of synthetic resampled
+windows (neutral, trending, choppy, and adverse regimes), because the
+final window is a different three days that nobody has seen.
