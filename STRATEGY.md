@@ -6,7 +6,8 @@ every fill and fills at the next candle's open. That shape rewards two
 things: being invested when alts rise against BTC, and never letting the
 equity curve draw down far, because drawdown multiplies the whole final
 balance. This bot holds one full-size position at a time, buys the deepest
-qualifying dip, and defends the equity curve with brakes.
+qualifying dip, banks positions that start giving back their gains, and
+defends the equity curve with brakes.
 
 ## Ledger replica
 
@@ -20,45 +21,77 @@ the brakes see the same drawdown the scorer computes.
 
 ## Signals
 
-Per asset, from BTC-quoted closes: SMA28 (7 hours) and SMA120 (30 hours),
-dip depth below the 80-step (20-hour) rolling high, and a stabilization
-check (close above the close 2 steps ago). Moving averages use at least 24
-closes and expand to their full window as history grows, so the bot can act
-early in the window without warmup data from before it.
+Per asset, from BTC-quoted closes: SMA28 (7 hours), SMA48 (12 hours) and
+SMA192 (48 hours); dip depth below the 128-step (32-hour) rolling high; a
+stabilization check (close above the close 2 steps ago); and 24-step
+momentum. Moving averages use at least 24 closes and expand to their full
+window as history grows, so the bot can act early in the window without
+warmup data from before it.
 
 ## Entries
 
-Only one position is held at a time, at 100% of equity, in whichever asset
+The main position is a single 100%-of-equity holding in whichever asset
 shows the deepest qualifying dip. An asset qualifies when:
 
-- its dip from the 80-step rolling high is at least 0.8%,
-- its close is still above SMA120 less a 1.8% buffer (a pullback inside a
+- its dip from the 128-step rolling high is at least 0.3%,
+- its close is still above SMA192 less a 1.5% buffer (a pullback inside a
   longer uptrend, not a breakdown),
 - the dip has stopped falling (close above the close 2 steps ago).
 
 Entries are blocked while the equity drawdown from the re-armed peak
 exceeds 2.5%, while the all-time equity drawdown exceeds 3.5%, or during
-the 32-step cooldown after a brake exit. Buying weakness inside an intact
-trend, at full size, is what lets the bot be invested for the rises that
-drive the final balance, while the drawdown caps keep it out of entries
-made while the equity curve is already damaged.
+cooldowns. Buying weakness inside an intact trend, at full size, is what
+lets the bot be invested for the rises that drive the final balance, while
+the drawdown caps keep it out of entries made while the equity curve is
+already damaged.
+
+After a peak-lock or trailing exit (below), a 32-step re-entry window
+opens. Inside it the bot buys back on a fresh 0.3% dip, or, if price runs
+away instead of dipping, on momentum: 24-step momentum above 2% with the
+trend up, in the asset with the strongest momentum. Banking a position
+that is giving back gains only pays if the bot can get back in when the
+rise resumes; the re-entry window is that second half.
+
+While completely flat with the mid trend up (close and SMA28 above
+SMA48), a micro overlay trades small dips: buy 48% of equity on a 0.5%
+dip from the 48-step high with a stabilizing close, in the asset with the
+deepest micro dip. The overlay only runs in a confirmed mid uptrend and
+never alongside the main position, so idle cash earns something in
+trending windows without adding exposure in chop.
 
 ## Exits
+
+Main position:
 
 - Equity brake: if equity falls more than 3.5% below its peak, sell at
   once and cool down 32 steps. After the cooldown, with no position held,
   the brake peak re-arms from current equity: the scorer's worst drawdown
   is already locked in by then, so re-arming caps further incremental
   drawdown instead of locking the bot in cash for the rest of the window.
-- Trend break, fast: a close more than 2.0% below SMA120 sells at once.
+- Peak-lock: while the position is still at least 2% in profit, sell once
+  equity has given back 1.2% from its peak (once per position). This
+  banks most of a rise before a pullback can deepen the worst drawdown,
+  and the re-entry window can buy the resumption.
+- Gain-gated trailing stop: once the position is up 4%, exit on a 1.8%
+  fall from the position's peak close. Winners below 4% are not trailed,
+  so ordinary noise does not shake the bot out early.
+- Fail-stop: a position still down 1.2% after 8 steps is wrong; exit.
+- Trend break, fast: a close more than 2.0% below SMA192 sells at once.
+- Rollover: a position up more than 6% that closes below SMA28 sells.
 - Trend break, slow: 16 consecutive closes with the fast trend broken
-  (SMA28 at or below SMA120, or close at or below SMA120) sell. The
+  (SMA28 at or below SMA192, or close at or below SMA192) sell. The
   16-step hysteresis rides out brief dips below the mean that recover,
   and exits trends that stay broken.
 
-There is no fixed take-profit: winners are held while the trend holds,
-because a take-profit that exits a continuing rise pays the 0.3% fee twice
-and gives up the rest of the move.
+Micro position: exit on a 1.5% trailing stop from its peak close, a 1.2%
+take-profit, a 1.0% stop, 6 consecutive closes at or below SMA48, or the
+equity brake. Micro exits cool down 4 steps.
+
+There is no fixed take-profit on the main position: winners are held
+while the trend holds, because exiting a continuing rise pays the 0.3%
+fee twice and gives up the rest of the move. The peak-lock and the
+gain-gated trail are the middle path: they only act once a position has
+real gains to protect.
 
 ## Eligibility guard
 
@@ -70,9 +103,10 @@ a small position over the last 48 steps.
 
 No rotation churn (switching assets pays the fee on both legs and the
 three assets move together), no averaging down, no entries while the
-equity curve is already drawn down, and no parameters that only work at
-one exact setting: thresholds were chosen from wide plateaus that behaved
-consistently across the practice window's sub-periods, parameter
-perturbations of plus/minus 20%, and hundreds of synthetic resampled
-windows (neutral, trending, choppy, and adverse regimes), because the
-final window is a different three days that nobody has seen.
+equity curve is already drawn down, no micro trades outside a confirmed
+mid uptrend, and no parameters that only work at one exact setting:
+thresholds were chosen from wide plateaus that behaved consistently
+across the practice window's sub-periods, parameter perturbations of
+plus/minus 20%, and hundreds of synthetic resampled windows (neutral,
+trending, choppy, and adverse regimes), because the final window is a
+different three days that nobody has seen.
