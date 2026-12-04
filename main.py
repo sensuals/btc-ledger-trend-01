@@ -31,11 +31,11 @@ START_PBTC = 10**12
 UNIVERSE = ("ETH", "SOL", "RAY")
 
 FAST = 28
-SLOW = 120
+SLOW = 192
 MIN_PERIODS = 24
-DIP_N = 80
-DIP_MIN = 0.008
-DIP_BUF = 0.018
+DIP_N = 128
+DIP_MIN = 0.003
+DIP_BUF = 0.015
 STAB = 2
 SIZE = 100
 EXIT_HYST = 16
@@ -44,6 +44,18 @@ BRAKE = 0.035
 COOLDOWN = 32
 ENTRY_DD_MAX = 0.025
 GLOBAL_STOP = 0.035
+FAIL_PCT = 0.012
+FAIL_STEPS = 8
+LOCK_DD = 0.012
+LOCK_MIN_GAIN = 0.02
+GTRAIL = 0.018
+ARM_GAIN = 0.04
+LOCK_GAIN = 0.06
+TRAIL_COOLDOWN = 0
+REENTRY_WINDOW = 32
+REENTRY_DIP_MIN = 0.003
+MOM_N = 24
+MOM_MIN = 0.02
 GUARD_STEP = 240
 GUARD_ASSET = "ETH"
 GUARD_PCT = 20
@@ -68,7 +80,8 @@ def sma(vals, n):
 
 class Asset:
     __slots__ = ("closes", "latest_close", "qty", "pending", "break_streak",
-                 "pos_peak", "entry_step", "entry_price")
+                 "pos_peak", "entry_step", "entry_price", "trail_armed",
+                 "lock_done")
 
     def __init__(self):
         self.closes = []
@@ -79,6 +92,8 @@ class Asset:
         self.pos_peak = None
         self.entry_step = None
         self.entry_price = None
+        self.trail_armed = False
+        self.lock_done = False
 
     def sma(self, n):
         if len(self.closes) < min(n, MIN_PERIODS):
@@ -98,6 +113,11 @@ class Asset:
         hi = max(self.closes[-DIP_N:])
         return 1.0 - self.closes[-1] / hi if hi > 0 else 0.0
 
+    def momentum(self):
+        if len(self.closes) <= MOM_N or self.latest_close is None:
+            return -1.0
+        return self.closes[-1] / self.closes[-1 - MOM_N] - 1.0
+
 
 class Bot:
     def __init__(self):
@@ -107,6 +127,8 @@ class Bot:
         self.peak_eq = START_PBTC
         self.peak_alltime = START_PBTC
         self.cooldown_until = -1
+        self.trail_cooldown_until = -1
+        self.reentry_until = -1
         self.filled_trades = 0
         self.guard_done = False
         self.brake_reset_pending = False
@@ -135,6 +157,8 @@ class Bot:
                 a.entry_step = step
                 a.pos_peak = None
                 a.entry_price = float(open_price)
+                a.trail_armed = False
+                a.lock_done = False
             a.qty += qty
             self.filled_trades += 1
         else:
@@ -171,6 +195,12 @@ class Bot:
         a.pending = ("sell", qty, t)
         a.break_streak = 0
         return {"action": "sell", "pct": 100}
+
+    def _lock_exit(self, a, equity, t, step):
+        self.trail_cooldown_until = max(self.trail_cooldown_until,
+                                        step + TRAIL_COOLDOWN)
+        self.reentry_until = step + REENTRY_WINDOW
+        return self._do_sell_all(a, equity, t)
 
     def decide(self, line):
         try:
@@ -219,16 +249,39 @@ class Bot:
         dd = 1.0 - equity / self.peak_eq if self.peak_eq > 0 else 0.0
         dd_all = 1.0 - equity / self.peak_alltime if self.peak_alltime > 0 else 0.0
 
-        # Exits for a held asset.
+        up = a.trend_up()
+        gain = (x / a.entry_price - 1.0) if (a.qty > 0 and a.entry_price) else 0.0
+
+        # Main position exits.
         if a.qty > 0 and a.pending is None:
             if dd > BRAKE:
                 self.cooldown_until = step + COOLDOWN
                 self.brake_reset_pending = True
                 return self._do_sell_all(a, equity, t)
+            # Peak-lock: bank the position while it is still in profit once
+            # equity has given back LOCK_DD from its peak (once per position).
+            if gain >= LOCK_MIN_GAIN and dd > LOCK_DD and not a.lock_done:
+                a.lock_done = True
+                return self._lock_exit(a, equity, t, step)
+            # Gain-gated trailing stop from the position's peak close.
+            if a.pos_peak is not None:
+                if gain >= ARM_GAIN:
+                    a.trail_armed = True
+                if a.trail_armed and x < a.pos_peak * (1.0 - GTRAIL):
+                    return self._lock_exit(a, equity, t, step)
+            # Fail-stop: a position still down after FAIL_STEPS is wrong.
+            if (a.entry_price and a.entry_step is not None
+                    and step - a.entry_step >= FAIL_STEPS
+                    and x < a.entry_price * (1.0 - FAIL_PCT)):
+                return self._do_sell_all(a, equity, t)
             ms = a.sma(SLOW)
             if ms is not None and x < ms * (1.0 - EXIT_BUF):
                 return self._do_sell_all(a, equity, t)
-            if a.trend_up():
+            # A big winner that closes below the fast mean is rolling over.
+            mf = a.sma(FAST)
+            if gain > LOCK_GAIN and mf is not None and x < mf:
+                return self._do_sell_all(a, equity, t)
+            if up:
                 a.break_streak = 0
             else:
                 a.break_streak += 1
@@ -238,16 +291,25 @@ class Bot:
 
         # Entries: deepest qualifying dip wins the single position.
         entry_dd_ok = dd <= ENTRY_DD_MAX and dd_all <= GLOBAL_STOP
-        if a.qty == 0 and a.pending is None and step > self.cooldown_until and entry_dd_ok:
+        cool_ok = step > self.cooldown_until and step > self.trail_cooldown_until
+        if a.qty == 0 and a.pending is None and cool_ok and entry_dd_ok:
             if not self._any_pos() and not self._any_pending():
                 ms = a.sma(SLOW)
                 stab_ok = len(closes) > STAB and x > closes[-1 - STAB]
-                ok = (a.dip() >= DIP_MIN and ms is not None
+                dthr = REENTRY_DIP_MIN if step <= self.reentry_until else DIP_MIN
+                ok = (a.dip() >= dthr and ms is not None
                       and x > ms * (1.0 - DIP_BUF) and stab_ok)
                 if ok:
                     best = max(self.assets.values(), key=lambda z: z.dip())
                     if best is a:
                         return self._do_buy(a, equity, SIZE, t)
+                # Burst re-entry: after a lock exit, buy back on momentum if
+                # price runs away instead of offering a fresh dip.
+                if step <= self.reentry_until and up and len(closes) > MOM_N:
+                    if a.momentum() > MOM_MIN and ms is not None and x > ms:
+                        best = max(self.assets.values(), key=lambda z: z.momentum())
+                        if best is a:
+                            return self._do_buy(a, equity, SIZE, t)
 
         # Eligibility guard: at least one filled trade must exist.
         if (step >= GUARD_STEP and self.filled_trades == 0 and not self.guard_done
