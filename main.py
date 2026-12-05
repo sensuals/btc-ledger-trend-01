@@ -34,47 +34,59 @@ the entry always meets the one-filled-trade bar.
 """
 
 import json
+import math
 import sys
 
 STEP_MS = 900_000
 QTY_PER_UNIT = 10**12
 START_PBTC = 10**12
 UNIVERSE = ("ETH", "SOL", "RAY")
+ASSET_IDX = {name: i for i, name in enumerate(UNIVERSE)}
 
 FAST = 28
 SLOW = 192
 MIN_PERIODS = 24
-DIP_N = 192
-DIP_MIN = 0.003
+DIP_N = 224
+DIP_MIN = 0.002
 DIP_BUF = 0.015
 STAB = 2
 SIZE = 100
 EXIT_HYST = 16
-EXIT_BUF = 0.02
+EXIT_BUF = 0.03
 BRAKE = 0.035
 COOLDOWN = 24
-ENTRY_DD_MAX = 0.025
+ENTRY_DD_MAX = 0.022
 GLOBAL_STOP = 0.035
 FAIL_PCT = 0.012
 FAIL_STEPS = 8
 LOCK_DD = 0.012
-LOCK_MIN_GAIN = 0.02
+LOCK_MIN_GAIN = 0.03
 GTRAIL = 0.018
 ARM_GAIN = 0.04
-LOCK_GAIN = 0.07
+LOCK_GAIN = 0.06
 TRAIL_COOLDOWN = 0
 REENTRY_WINDOW = 96
 REENTRY_DIP_MIN = 0.003
-MOM_N = 16
+MOM_N = 12
 MOM_MIN = 0.02
+MOM_MIN_G = 0.03
+VOL_N = 48
+VOL_ALPHA = 0.5
+DD_DERISK = 0.025
+DD_DERISK_PCT = 40
+EP_CAP = 3
+EP_OVERRIDE_MOM = 0.03
+EP_OVERRIDE_N = 24
+DUST_THRESH = 2
+VDUST_MAX = 192
 MICRO_MA_N = 48
 MICRO_N = 48
 MICRO_DIP_MIN = 0.005
-MICRO_SIZE = 80
+MICRO_SIZE = 92
 MICRO_TRAIL = 0.008
 MICRO_TP = 0.012
 MICRO_STOP = 0.01
-MICRO_HYST = 6
+MICRO_HYST = 8
 MICRO_COOLDOWN = 4
 GUARD_STEP = 240
 GUARD_ASSET = "ETH"
@@ -91,17 +103,10 @@ def value(qty, price):
     return qty * price // QTY_PER_UNIT
 
 
-def sma(vals, n):
-    if not vals:
-        return None
-    w = vals[-n:]
-    return sum(w) / len(w)
-
-
 class Asset:
     __slots__ = ("closes", "latest_close", "qty", "pending", "break_streak",
                  "pos_peak", "entry_step", "entry_price", "micro", "micro_peak",
-                 "trail_armed", "lock_done")
+                 "trail_armed", "lock_done", "lock_count", "derisk_done")
 
     def __init__(self):
         self.closes = []
@@ -116,6 +121,8 @@ class Asset:
         self.micro_peak = None
         self.trail_armed = False
         self.lock_done = False
+        self.lock_count = 0
+        self.derisk_done = False
 
     def sma(self, n):
         if len(self.closes) < min(n, MIN_PERIODS):
@@ -141,10 +148,21 @@ class Asset:
         hi = max(self.closes[-MICRO_N:])
         return 1.0 - self.closes[-1] / hi if hi > 0 else -1.0
 
-    def momentum(self):
-        if len(self.closes) <= MOM_N or self.latest_close is None:
+    def mom(self, n):
+        if len(self.closes) <= n or self.latest_close is None:
             return -1.0
-        return self.closes[-1] / self.closes[-1 - MOM_N] - 1.0
+        return self.closes[-1] / self.closes[-1 - n] - 1.0
+
+    def vol(self, n=VOL_N):
+        c = self.closes[-(n + 1):]
+        if len(c) < 9:
+            return 0.0
+        rets = [math.log(c[i + 1] / c[i]) for i in range(len(c) - 1)]
+        m = sum(rets) / len(rets)
+        return (sum((r - m) ** 2 for r in rets) / len(rets)) ** 0.5
+
+    def blend_score(self):
+        return self.dip() / (max(self.vol(VOL_N), 0.0008) ** VOL_ALPHA)
 
 
 class Bot:
@@ -160,6 +178,11 @@ class Bot:
         self.filled_trades = 0
         self.guard_done = False
         self.brake_reset_pending = False
+        self.episodes = 0
+        self.last_sell_step = -10**9
+        self.vdust = {name: None for name in UNIVERSE}
+        self.vdust_dead = {}
+        self._sell_is_micro = False
 
     def equity(self):
         e = self.btc
@@ -187,6 +210,8 @@ class Bot:
                 a.entry_price = float(open_price)
                 a.trail_armed = False
                 a.lock_done = False
+                a.lock_count = 0
+                a.derisk_done = False
             a.qty += qty
             self.filled_trades += 1
         else:
@@ -198,12 +223,18 @@ class Bot:
                 a.entry_price = None
             self.filled_trades += 1
 
+    def _real_qty(self, a):
+        # Dust-fix: a remainder worth at most DUST_THRESH pBTC counts as flat.
+        if a.qty <= 0 or a.latest_close is None:
+            return a.qty
+        return a.qty if value(a.qty, a.latest_close) > DUST_THRESH else 0
+
     def _waiting_buy_spend(self):
         return sum(a.pending[1] for a in self.assets.values()
                    if a.pending is not None and a.pending[0] == "buy")
 
     def _any_pos(self):
-        return any(a.qty > 0 for a in self.assets.values())
+        return any(self._real_qty(a) > 0 for a in self.assets.values())
 
     def _any_pending(self):
         return any(a.pending is not None for a in self.assets.values())
@@ -215,7 +246,21 @@ class Bot:
         a.pending = ("buy", spend, t)
         return {"action": "buy", "pct": pct}
 
-    def _do_sell_all(self, a, equity, t):
+    def _do_sell_all(self, a, equity, t, step):
+        if self._real_qty(a) > 0:
+            self.last_sell_step = step
+            is_micro = self._sell_is_micro or a.micro
+            self._sell_is_micro = False
+            real_value = value(a.qty, a.latest_close) if a.latest_close else 0
+            if real_value > DUST_THRESH and not is_micro:
+                # Virtual dust: keep the sold position's exit conditions as an
+                # entry gate so selling the real dust does not shift entries.
+                name = next(n for n, z in self.assets.items() if z is a)
+                self.vdust[name] = dict(entry_price=a.entry_price,
+                                        entry_step=a.entry_step,
+                                        peak=a.pos_peak, streak=0,
+                                        trail_armed=a.trail_armed,
+                                        lock_done=a.lock_done, start=step)
         qty = equity * QTY_PER_UNIT // a.latest_close
         qty = min(qty, a.qty)
         if qty <= 0:
@@ -224,11 +269,90 @@ class Bot:
         a.break_streak = 0
         return {"action": "sell", "pct": 100}
 
+    def _do_sell_pct(self, a, equity, pct, t):
+        qty = (equity * pct // 100) * QTY_PER_UNIT // a.latest_close
+        qty = min(qty, a.qty)
+        if qty <= 0:
+            return HOLD
+        a.pending = ("sell", qty, t)
+        return {"action": "sell", "pct": pct}
+
     def _lock_exit(self, a, equity, t, step):
         self.trail_cooldown_until = max(self.trail_cooldown_until,
                                         step + TRAIL_COOLDOWN)
         self.reentry_until = step + REENTRY_WINDOW
-        return self._do_sell_all(a, equity, t)
+        return self._do_sell_all(a, equity, t, step)
+
+    def _vdust_update(self, a, name, step, x, dd, up):
+        vd = self.vdust.get(name)
+        if vd is None:
+            return
+        if vd["peak"] is None or x > vd["peak"]:
+            vd["peak"] = x
+        gain = (x / vd["entry_price"] - 1.0) if vd["entry_price"] else 0.0
+        die = False
+        if dd > BRAKE:
+            self.cooldown_until = step + COOLDOWN
+            self.brake_reset_pending = True
+            die = True
+        elif (gain >= LOCK_MIN_GAIN and dd > LOCK_DD and not vd["lock_done"]):
+            self.reentry_until = step + REENTRY_WINDOW
+            die = True
+        elif vd["peak"] is not None and (
+                (gain >= ARM_GAIN or vd["trail_armed"])
+                and x < vd["peak"] * (1.0 - GTRAIL)):
+            self.reentry_until = step + REENTRY_WINDOW
+            die = True
+        elif (vd["entry_price"] and vd["entry_step"] is not None
+              and step - vd["entry_step"] >= FAIL_STEPS
+              and x < vd["entry_price"] * (1.0 - FAIL_PCT)):
+            die = True
+        else:
+            ms = a.sma(SLOW)
+            mf = a.sma(FAST)
+            if ms is not None and x < ms * (1.0 - EXIT_BUF):
+                die = True
+            elif vd["entry_price"] and gain > LOCK_GAIN and mf is not None and x < mf:
+                die = True
+            else:
+                if gain >= ARM_GAIN:
+                    vd["trail_armed"] = True
+                if up:
+                    vd["streak"] = 0
+                else:
+                    vd["streak"] += 1
+                    if vd["streak"] >= EXIT_HYST:
+                        die = True
+        if not die and step - vd["start"] >= VDUST_MAX:
+            die = True
+        if die:
+            self.vdust[name] = None
+            self.vdust_dead[name] = step
+
+    def _ep_blocked(self, a, step, up, burst=False):
+        if self.episodes < EP_CAP:
+            return False
+        if burst:
+            return False
+        if step <= self.reentry_until:
+            return False
+        if a.mom(EP_OVERRIDE_N) > EP_OVERRIDE_MOM:
+            return False
+        if up and a.mom(48) > 0.005:
+            return False
+        return True
+
+    def _entry_qualified(self, a, dthr):
+        ms = a.sma(SLOW)
+        if ms is None or a.latest_close is None:
+            return False
+        if a.dip() < dthr:
+            return False
+        if a.latest_close <= ms * (1.0 - DIP_BUF):
+            return False
+        if len(a.closes) <= STAB or a.latest_close <= a.closes[-1 - STAB]:
+            return False
+        return True
 
     def decide(self, line):
         try:
@@ -260,7 +384,8 @@ class Bot:
         a.closes.append(float(close_price))
         closes = a.closes
         x = closes[-1]
-        if a.qty > 0:
+        rq = self._real_qty(a)
+        if rq > 0:
             a.pos_peak = x if a.pos_peak is None else max(a.pos_peak, x)
             if a.micro:
                 a.micro_peak = x if a.micro_peak is None else max(a.micro_peak, x)
@@ -280,21 +405,40 @@ class Bot:
         dd_all = 1.0 - equity / self.peak_alltime if self.peak_alltime > 0 else 0.0
 
         up = a.trend_up()
-        gain = (x / a.entry_price - 1.0) if (a.qty > 0 and a.entry_price) else 0.0
+        gain = (x / a.entry_price - 1.0) if (rq > 0 and a.entry_price) else 0.0
+
+        vdust_block = False
+        if any(v is not None for v in self.vdust.values()):
+            vdust_block = True
+        else:
+            for dn, ds in list(self.vdust_dead.items()):
+                if ds == step - 1 and ASSET_IDX[name] < ASSET_IDX[dn]:
+                    vdust_block = True
+                if ds < step - 1:
+                    del self.vdust_dead[dn]
+        if self.vdust.get(name) is not None and rq == 0 and a.pending is None:
+            self._vdust_update(a, name, step, x, dd, up)
+
+        # Dust cleanup: sell the floored remainder so it cannot block entries.
+        if a.qty > 0 and a.pending is None and rq == 0:
+            a.micro = False
+            a.micro_peak = None
+            return self._do_sell_all(a, equity, t, step)
 
         # Micro position exits.
-        if a.qty > 0 and a.micro and a.pending is None:
+        if rq > 0 and a.micro and a.pending is None:
             if dd > BRAKE:
                 self.cooldown_until = step + COOLDOWN
                 self.brake_reset_pending = True
                 a.micro = False
-                return self._do_sell_all(a, equity, t)
+                self._sell_is_micro = True
+                return self._do_sell_all(a, equity, t, step)
             exit_micro = False
+            if a.entry_price and x < a.entry_price * (1.0 - MICRO_STOP):
+                exit_micro = True
             if a.micro_peak is not None and x < a.micro_peak * (1.0 - MICRO_TRAIL):
                 exit_micro = True
             if gain >= MICRO_TP:
-                exit_micro = True
-            if a.entry_price and x < a.entry_price * (1.0 - MICRO_STOP):
                 exit_micro = True
             mm = a.sma(MICRO_MA_N)
             if not (mm is not None and x > mm):
@@ -306,22 +450,29 @@ class Bot:
             if exit_micro:
                 a.micro = False
                 a.micro_peak = None
+                self._sell_is_micro = True
                 self.trail_cooldown_until = max(self.trail_cooldown_until,
                                                 step + MICRO_COOLDOWN)
-                return self._do_sell_all(a, equity, t)
+                return self._do_sell_all(a, equity, t, step)
             return HOLD
 
         # Main position exits.
-        if a.qty > 0 and a.pending is None:
+        if rq > 0 and a.pending is None:
             if dd > BRAKE:
                 self.cooldown_until = step + COOLDOWN
                 self.brake_reset_pending = True
-                return self._do_sell_all(a, equity, t)
+                return self._do_sell_all(a, equity, t, step)
             # Peak-lock: bank the position while it is still in profit once
             # equity has given back LOCK_DD from its peak (once per position).
             if gain >= LOCK_MIN_GAIN and dd > LOCK_DD and not a.lock_done:
                 a.lock_done = True
+                a.lock_count += 1
                 return self._lock_exit(a, equity, t, step)
+            # De-risk: sell part of a non-losing position once equity
+            # drawdown passes DD_DERISK (once per position).
+            if dd > DD_DERISK and not a.derisk_done and gain > -0.005:
+                a.derisk_done = True
+                return self._do_sell_pct(a, equity, DD_DERISK_PCT, t)
             # Gain-gated trailing stop from the position's peak close.
             if a.pos_peak is not None:
                 if gain >= ARM_GAIN:
@@ -332,52 +483,60 @@ class Bot:
             if (a.entry_price and a.entry_step is not None
                     and step - a.entry_step >= FAIL_STEPS
                     and x < a.entry_price * (1.0 - FAIL_PCT)):
-                return self._do_sell_all(a, equity, t)
+                return self._do_sell_all(a, equity, t, step)
             ms = a.sma(SLOW)
             if ms is not None and x < ms * (1.0 - EXIT_BUF):
-                return self._do_sell_all(a, equity, t)
+                return self._do_sell_all(a, equity, t, step)
             # A big winner that closes below the fast mean is rolling over.
             mf = a.sma(FAST)
             if gain > LOCK_GAIN and mf is not None and x < mf:
-                return self._do_sell_all(a, equity, t)
+                return self._do_sell_all(a, equity, t, step)
             if up:
                 a.break_streak = 0
             else:
                 a.break_streak += 1
                 if a.break_streak >= EXIT_HYST:
-                    return self._do_sell_all(a, equity, t)
+                    return self._do_sell_all(a, equity, t, step)
             return HOLD
 
-        # Entries: deepest qualifying dip wins the single position.
+        # Entries.
         entry_dd_ok = dd <= ENTRY_DD_MAX and dd_all <= GLOBAL_STOP
         cool_ok = step > self.cooldown_until and step > self.trail_cooldown_until
-        if a.qty == 0 and a.pending is None and cool_ok and entry_dd_ok:
-            if not self._any_pos() and not self._any_pending():
+        sell_cool_ok = step > self.last_sell_step
+        if rq == 0 and a.pending is None and cool_ok and entry_dd_ok:
+            n_pos = sum(1 for z in self.assets.values() if self._real_qty(z) > 0)
+            n_pend = sum(1 for z in self.assets.values() if z.pending is not None)
+            if n_pos == 0 and n_pend == 0 and not vdust_block:
                 ms = a.sma(SLOW)
-                stab_ok = len(closes) > STAB and x > closes[-1 - STAB]
-                dthr = REENTRY_DIP_MIN if step <= self.reentry_until else DIP_MIN
-                ok = (a.dip() >= dthr and ms is not None
-                      and x > ms * (1.0 - DIP_BUF) and stab_ok)
-                if ok:
-                    best = max(self.assets.values(), key=lambda z: z.dip())
+                dthr = DIP_MIN
+                if step <= self.reentry_until:
+                    dthr = min(dthr, REENTRY_DIP_MIN)
+                ok = self._entry_qualified(a, dthr)
+                if ok and sell_cool_ok and not self._ep_blocked(a, step, up, burst=False):
+                    best = max(self.assets.values(), key=lambda z: z.blend_score())
                     if best is a:
+                        self.episodes += 1
                         return self._do_buy(a, equity, SIZE, t)
-                # Burst re-entry: after a lock exit, buy back on momentum if
-                # price runs away instead of offering a fresh dip.
-                if step <= self.reentry_until and up and len(closes) > MOM_N:
-                    if a.momentum() > MOM_MIN and ms is not None and x > ms:
-                        best = max(self.assets.values(), key=lambda z: z.momentum())
+                # Burst entry: buy on momentum when price runs away instead
+                # of offering a dip (general, stricter outside re-entry).
+                mom_thr = MOM_MIN if step <= self.reentry_until else MOM_MIN_G
+                if (up and len(closes) > MOM_N and sell_cool_ok
+                        and not self._ep_blocked(a, step, up, burst=True)):
+                    if a.mom(MOM_N) > mom_thr and ms is not None and x > ms:
+                        best = max(self.assets.values(), key=lambda z: z.mom(MOM_N))
                         if best is a:
+                            self.episodes += 1
                             return self._do_buy(a, equity, SIZE, t)
                 # Micro overlay: small dip trades while flat in a mid uptrend.
-                if len(closes) > MICRO_N:
+                if len(closes) > MICRO_N and step > self.last_sell_step:
                     mm = a.sma(MICRO_MA_N)
                     mf = a.sma(FAST)
                     if mm is not None and mf is not None and x > mm and mf > mm:
                         mstab = x > closes[-2] if len(closes) > 2 else False
-                        if a.micro_dip() >= MICRO_DIP_MIN and mstab:
+                        if a.micro_dip() >= MICRO_DIP_MIN and mstab and a.mom(48) >= 0.0:
                             best = max(self.assets.values(), key=lambda z: z.micro_dip())
                             if best is a:
+                                self.episodes += 1
                                 a.micro = True
                                 a.micro_peak = x
                                 return self._do_buy(a, equity, MICRO_SIZE, t)
