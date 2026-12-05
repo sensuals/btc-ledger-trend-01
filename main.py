@@ -1,4 +1,5 @@
-"""BTC Ledger bot: dip-buy rotation with peak-lock, burst re-entry, micro overlay.
+"""BTC Ledger bot: dip-buy rotation with peak-lock, burst re-entry, micro overlay,
+dust-fix with virtual-dust gate, episode cap, volatility-blended selection.
 
 Protocol agent-fun/btc-ledger/v1: one JSON candle line in (ETH, SOL, RAY quoted
 in BTC, 15-minute candles), exactly one JSON decision line out per candle, read
@@ -9,28 +10,37 @@ so the bot holds a single full-size position only while the trend supports it
 and defends the equity curve with brakes measured on an exact integer replica
 of its own ledger (BTC balance, quantities, pending fills at the next open,
 equity marked at the latest closes, peak equity). The main entry buys the
-deepest dip among the three assets: price at least 0.3% below its 128-step
-rolling high, still above SMA192 less a 1.5% buffer, and no longer falling
-(close above the close 2 steps ago). Entries are blocked while the drawdown
-from the re-armed equity peak exceeds 2.5%, while the all-time equity
-drawdown exceeds 3.5%, or during cooldowns. Exits: a 3.5% equity drawdown
-brake (the peak re-arms after the 32-step cooldown so the bot is never
-locked in cash); a peak-lock that sells while the position is still at
-least 2% in profit once equity has given back 1.2% from its peak; a
-gain-gated trailing stop that arms once the position is up 4% and exits on
-a 1.8% fall from the position's peak close; a fail-stop that exits a
-position still down 1.2% after 8 steps; an exit when a position up more
-than 6% closes below SMA28; an immediate exit when the close falls more
-than 2.0% below SMA192; or 16 consecutive closes with the fast trend
-broken (SMA28 at or below SMA192, or close at or below SMA192). After a
-peak-lock or trailing exit, a 32-step re-entry window opens: the bot buys
-back on a fresh 0.3% dip, or on momentum (24-step momentum above 2% with
-the trend up) if price runs away instead of dipping. While completely
-flat with the mid trend up (close and SMA28 above SMA48), a small micro
-overlay buys 48% on a 0.5% dip from the 48-step high and exits on a 1.5%
-trailing stop, a 1.2% take-profit, a 1.0% stop, or 6 closes below SMA48.
-A late-window guard buys 20% of ETH if no trade has filled by step 240, so
-the entry always meets the one-filled-trade bar.
+best dip among the three assets, ranked by dip depth divided by the square
+root of 48-step volatility: price at least 0.2% below its 224-step rolling
+high, still above SMA192 less a 1.5% buffer, and no longer falling (close
+above the close 2 steps ago). Entries are blocked while the drawdown from
+the re-armed equity peak exceeds 2.2%, while the all-time equity drawdown
+exceeds 3.5%, or during cooldowns. An episode cap allows at most 3 main
+episodes per window; past the cap only re-entry, burst, momentum-override
+(24-step momentum above 3%), or trend-confirmed entries pass. Exits: a 3.5%
+equity drawdown brake (the peak re-arms after the 24-step cooldown so the
+bot is never locked in cash); a peak-lock that sells while the position is
+still at least 3% in profit once equity has given back 1.2% from its peak;
+a de-risk sale of 40% once equity drawdown passes 2.5% while the position
+is not losing; a gain-gated trailing stop that arms once the position is up
+4% and exits on a 1.8% fall from the position's peak close; a fail-stop
+that exits a position still down 1.2% after 8 steps; an exit when a
+position up more than 6% closes below SMA28; an immediate exit when the
+close falls more than 3.0% below SMA192; or 16 consecutive closes with the
+fast trend broken. After a peak-lock or trailing exit, a 96-step re-entry
+window opens: the bot buys back on a fresh dip, or on momentum (12-step
+momentum above 2% in the window, 3% outside it) if price runs away instead
+of dipping. Sell-all orders are floored by the ledger and can leave a dust
+remainder worth at most 2 pBTC; the bot sells that dust on the next candle
+so it never blocks entries, but keeps a virtual copy of the sold position
+whose exit conditions (brake, peak-lock, trailing stop, fail-stop, trend
+break, at most 192 steps) must fire before new entries open, preserving
+the entry timing the dust position used to impose. While completely flat
+with the mid trend up (close and SMA28 above SMA48) and 48-step momentum
+non-negative, a micro overlay buys 92% on a 0.5% dip from the 48-step high
+and exits on a 0.8% trailing stop, a 1.2% take-profit, a 1.0% stop, or 8
+closes below SMA48. A late-window guard buys 20% of ETH if no trade has
+filled by step 240, so the entry always meets the one-filled-trade bar.
 """
 
 import json
