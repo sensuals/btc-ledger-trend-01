@@ -43,7 +43,7 @@ act early in the window without warmup data from before it.
 
 The main position is a single 100%-of-equity holding in whichever asset
 shows the best qualifying dip, where "best" ranks dip depth divided by
-the square root of 48-step volatility: a deep dip in a calm asset beats
+48-step volatility to the 0.45 power: a deep dip in a calm asset beats
 an equally deep dip in a wild one, because the wild one's dip is more
 often noise. An asset qualifies when:
 
@@ -97,28 +97,35 @@ Main position:
   banks most of a rise before a pullback can deepen the worst drawdown,
   and the re-entry window can buy the resumption.
 - De-risk: once equity drawdown passes 2.5% while the position is not
-  losing, sell 40% of it (once per position). Trimming into a sagging
-  curve cuts the drawdown multiplier's bite without giving up the trend.
+  losing, sell 40% of it (once per position), and a second 40% tier once
+  drawdown passes 3.0%. Trimming into a sagging curve cuts the drawdown
+  multiplier's bite without giving up the trend.
+- Take-profit: once the position is up 12%, sell it whole and reopen the
+  re-entry window. A parabolic leg is sold into strength near its peak
+  and bought back on the next dip, instead of round-tripping through the
+  1.8% trailing stop.
 - Gain-gated trailing stop: once the position is up 4%, exit on a 1.8%
   fall from the position's peak close. Winners below 4% are not trailed,
   so ordinary noise does not shake the bot out early.
 - Fail-stop: a position still down 1.2% after 8 steps is wrong; exit.
-- Trend break, fast: a close more than 3.0% below SMA192 sells at once.
-- Rollover: a position up more than 6% that closes below SMA28 sells.
+- Trend break, fast: a close more than 3.5% below SMA192 sells at once.
+- Rollover: a position up more than 5% that closes below SMA28 sells.
 - Trend break, slow: 16 consecutive closes with the fast trend broken
   (SMA28 at or below SMA192, or close at or below SMA192) sell. The
   16-step hysteresis rides out brief dips below the mean that recover,
   and exits trends that stay broken.
 
 Micro position: exit on a 1.0% stop, a 0.8% trailing stop from its peak
-close, a 1.2% take-profit, 8 consecutive closes at or below SMA48, or the
+close, a 1.1% take-profit, 7 consecutive closes at or below SMA48, or the
 equity brake. Micro exits cool down 4 steps.
 
-There is no fixed take-profit on the main position: winners are held
-while the trend holds, because exiting a continuing rise pays the 0.3%
-fee twice and gives up the rest of the move. The peak-lock, the de-risk
-trim and the gain-gated trail are the middle path: they only act once a
-position has real gains to protect.
+Winners are held while the trend holds, with one exception: at +12% the
+take-profit banks the whole position and the re-entry window buys the
+next dip, which testing showed beats trailing a parabolic leg down
+through its first pullback. Below that level the peak-lock, the de-risk
+trims and the gain-gated trail are the middle path: they only act once a
+position has real gains to protect, because exiting a continuing rise
+early pays the 0.3% fee twice and gives up the rest of the move.
 
 ## Eligibility guard
 
