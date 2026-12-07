@@ -119,7 +119,8 @@ def value(qty, price):
 class Asset:
     __slots__ = ("closes", "latest_close", "qty", "pending", "break_streak",
                  "pos_peak", "entry_step", "entry_price", "micro", "micro_peak",
-                 "trail_armed", "lock_done", "lock_count", "derisk_done")
+                 "trail_armed", "lock_done", "lock_count", "derisk_done",
+                 "derisk2_done")
 
     def __init__(self):
         self.closes = []
@@ -136,6 +137,7 @@ class Asset:
         self.lock_done = False
         self.lock_count = 0
         self.derisk_done = False
+        self.derisk2_done = False
 
     def sma(self, n):
         if len(self.closes) < min(n, MIN_PERIODS):
@@ -225,6 +227,7 @@ class Bot:
                 a.lock_done = False
                 a.lock_count = 0
                 a.derisk_done = False
+                a.derisk2_done = False
             a.qty += qty
             self.filled_trades += 1
         else:
@@ -486,6 +489,12 @@ class Bot:
             if dd > DD_DERISK and not a.derisk_done and gain > -0.005:
                 a.derisk_done = True
                 return self._do_sell_pct(a, equity, DD_DERISK_PCT, t)
+            # Take-profit: bank a position up TP_EXIT and reopen the re-entry
+            # window, so a parabolic leg is sold into strength and bought
+            # back on the next dip instead of round-tripping through the
+            # trailing stop.
+            if gain >= TP_EXIT:
+                return self._lock_exit(a, equity, t, step)
             # Gain-gated trailing stop from the position's peak close.
             if a.pos_peak is not None:
                 if gain >= ARM_GAIN:
@@ -510,6 +519,11 @@ class Bot:
                 a.break_streak += 1
                 if a.break_streak >= EXIT_HYST:
                     return self._do_sell_all(a, equity, t, step)
+            # Second de-risk tier: sell another part of a non-losing position
+            # once equity drawdown passes DERISK2 (once per position).
+            if dd > DERISK2 and not a.derisk2_done and gain > -0.005:
+                a.derisk2_done = True
+                return self._do_sell_pct(a, equity, DERISK2_PCT, t)
             return HOLD
 
         # Entries.
