@@ -43,11 +43,11 @@ act early in the window without warmup data from before it.
 
 The main position is a single 100%-of-equity holding in whichever asset
 shows the best qualifying dip, where "best" ranks dip depth divided by
-48-step volatility to the 0.45 power: a deep dip in a calm asset beats
+the square root of 48-step volatility: a deep dip in a calm asset beats
 an equally deep dip in a wild one, because the wild one's dip is more
 often noise. An asset qualifies when:
 
-- its dip from the 224-step rolling high is at least 0.2%,
+- its dip from the 224-step rolling high is at least 0.4%,
 - its close is still above SMA192 less a 1.5% buffer (a pullback inside a
   longer uptrend, not a breakdown),
 - the dip has stopped falling (close above the close 2 steps ago).
@@ -55,10 +55,29 @@ often noise. An asset qualifies when:
 Entries are blocked while the equity drawdown from the re-armed peak
 exceeds 2.2%, while the all-time equity drawdown exceeds 3.5%, during
 cooldowns, on the step right after a sale, or while a virtual dust
-position is still alive. Buying weakness inside an intact trend, at full
-size, is what lets the bot be invested for the rises that drive the final
-balance, while the drawdown caps keep it out of entries made while the
-equity curve is already damaged.
+position is still alive. The drawdown cap tightens where entries are
+weakest: 1.3% inside the re-entry window (unless 48-step cross-asset
+breadth — mean 48-step momentum across the three assets — is above
++0.5%) and 1.1% whenever breadth is negative. While breadth is
+negative, entries into an asset whose 48-step volatility exceeds 0.5%
+are sized at 55% instead of full size, and the gain-gated trailing stop
+arms at 3% instead of 4%. Buying weakness inside an intact trend, at
+full size, is what lets the bot be invested for the rises that drive the
+final balance, while the drawdown caps keep it out of entries made
+while the equity curve is already damaged.
+
+A first-episode dip entry in a non-trend regime becomes a chop leg
+instead of a trend leg: it exits on a 3.5% take-profit, an armed
+trailing stop, a 1.5% stop, a trend-break, or a 96-step maximum hold,
+and after a losing chop leg a 12-step streak rule pauses chop entries.
+Chop legs are forbidden while cross-asset breadth is falling (mean
+24-step momentum below -1.2% or 48-step below -2.0%), because buying
+chop into a falling tape is how the entry drawdown cap gets spent
+before the real rise. Inside the re-entry window, a rally-ride entry
+buys the strongest-momentum asset whose 48-step dip is between 1.0%
+and 2.0% with 48-step momentum at least 2.5%, and rides it with a 2.8%
+trailing stop and no peak-lock or de-risk trims, so a resumed rise is
+held instead of trimmed.
 
 An episode cap allows at most 3 position episodes per window, micro
 trades included. Past the cap, only stronger evidence opens a new
@@ -77,7 +96,7 @@ when the rise resumes; the re-entry window is that second half.
 
 While completely flat with the mid trend up (close and SMA28 above
 SMA48) and 48-step momentum non-negative, a micro overlay trades small
-dips: buy 92% of equity on a 0.5% dip from the 48-step high with a
+dips: buy 96% of equity on a 0.5% dip from the 48-step high with a
 stabilizing close, in the asset with the deepest micro dip. The overlay
 only runs in a confirmed mid uptrend and never alongside the main
 position, so idle cash earns something in trending windows without
@@ -96,7 +115,7 @@ Main position:
   equity has given back 1.2% from its peak (once per position). This
   banks most of a rise before a pullback can deepen the worst drawdown,
   and the re-entry window can buy the resumption.
-- De-risk: once equity drawdown passes 2.5% while the position is not
+- De-risk: once equity drawdown passes 2.8% while the position is not
   losing, sell 40% of it (once per position), and a second 40% tier once
   drawdown passes 3.0%. Trimming into a sagging curve cuts the drawdown
   multiplier's bite without giving up the trend.
@@ -108,6 +127,7 @@ Main position:
   fall from the position's peak close. Winners below 4% are not trailed,
   so ordinary noise does not shake the bot out early.
 - Fail-stop: a position still down 1.2% after 8 steps is wrong; exit.
+  Re-entry legs get a faster verdict: down 1.0% after 7 steps exits.
 - Trend break, fast: a close more than 3.5% below SMA192 sells at once.
 - Rollover: a position up more than 5% that closes below SMA28 sells.
 - Trend break, slow: 16 consecutive closes with the fast trend broken
@@ -115,9 +135,12 @@ Main position:
   16-step hysteresis rides out brief dips below the mean that recover,
   and exits trends that stay broken.
 
-Micro position: exit on a 1.0% stop, a 0.8% trailing stop from its peak
+Micro position: exit on a 1.0% stop, a 0.7% trailing stop from its peak
 close, a 1.1% take-profit, 7 consecutive closes at or below SMA48, or the
-equity brake. Micro exits cool down 4 steps.
+equity brake. Micro exits cool down 4 steps. Chop legs exit on their
+3.5% take-profit, armed trail, 1.5% stop, trend-break, or 96-step hold;
+rally-ride legs exit on their 2.8% trailing stop or when 48-step
+momentum ends.
 
 Winners are held while the trend holds, with one exception: at +12% the
 take-profit banks the whole position and the re-entry window buys the
